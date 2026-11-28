@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <driver/i2c.h>
+#include "pins.h"
 #include "display.h"
 #include "input.h"
-#include "Audio.h"
+#include "audio_manager.h"
+#include "wifi_manager.h"
 #include "cartridge.h"
 
 // Include µGUI with C linkage
@@ -13,60 +15,11 @@ extern "C"
 #include "ugui/ugui.h"
 }
 
-// Battery
-#define RG_BATTERY_DRIVER 1
-#define RG_BATTERY_ADC_CHANNEL ADC1_CHANNEL_3
-#define RG_BATTERY_CALC_PERCENT(raw) (((raw)*2.f - 3500.f) / (4200.f - 3500.f) * 100.f)
-#define RG_BATTERY_CALC_VOLTAGE(raw) ((raw)*2.f * 0.001f)
-
-// Status LED
-#define RG_GPIO_LED GPIO_NUM_38
-
-// Display backlight
-#define RG_GPIO_LCD_BCKL GPIO_NUM_39
-
-// SPI
-#define RG_GPIO_SDSPI_MISO GPIO_NUM_9
-#define RG_GPIO_SDSPI_MOSI GPIO_NUM_11
-#define RG_GPIO_SDSPI_CLK GPIO_NUM_13
-#define RG_GPIO_SDSPI_CS GPIO_NUM_10
-
-// External I2S DAC
-#define RG_GPIO_SND_I2S_BCK GPIO_NUM_41
-#define RG_GPIO_SND_I2S_WS GPIO_NUM_42
-#define RG_GPIO_SND_I2S_DATA GPIO_NUM_40
-
-// I2C
-#define RG_I2C_SDA GPIO_NUM_2
-#define RG_I2C_CLK GPIO_NUM_1
-
-// Serial IO
-#define RG_TXD GPIO_NUM_43
-#define RG_RXD GPIO_NUM_44
-#define RG_USB_DP GPIO_NUM_20
-#define RG_USB_DM GPIO_NUM_19
-
-// Hardware Flags
-#define INIT_LCD 1
-#define INIT_BUTTONS 2
-#define INIT_SD_CARD 4
-#define INIT_SPIFFS 8
-#define INIT_WIFI 16
-#define INIT_AUDIO 32
-#define INIT_CARTRIDGE 64
-#define INIT_INFRARED 128
-
-// Sound events
-#define EVENT_SOUND_START 1
-#define EVENT_SOUND_STOP 2
-
 class Brutzelboy {
 private:
   void initDisplay();
-  void initAudio();
   void initSPIFFS();
   void initSDCard();
-  void readWifiConfig();
   void initWiFi();
   void initCartridge();
   void initInfrared();
@@ -85,19 +38,16 @@ private:
     return hardwareSupport & hardware;
   }
 
-  uint16_t keys;
-  void checkButtons();
-  void processButton(uint16_t key, bool pressed);
-
-  void (*buttonEventHandler)(const uint8_t event, const uint16_t value);
-  void (*soundEventHandler)(const uint8_t event, const uint16_t value);
-
-  void parseCredentialValues(const char* s);
-  char ssid[200];
-  char pwd[200];
+  AudioManager audio;
+  WifiManager wifi;
+  char ssid[WIFI_CREDENTIAL_MAX];
+  char pwd[WIFI_CREDENTIAL_MAX];
 
   // Cartridge-Konfiguration (wird in begin() verwendet)
   cartridge_config_t cartridgeCfg;
+  bool cartridgeConfigured = false;
+
+  bool audioSupports(SoundType type) const;
 
 public:
   /**
@@ -215,39 +165,45 @@ public:
    * @brief Add a text in queue to be play via TTS
    * @param char* text to be play
    * @param char* language to use in TTS
+   * @return true if added to queue
    */
-  void addTtsSoundToQueue(const char* source, const char* language);
+  bool addTtsSoundToQueue(const char* source, const char* language);
 
   /**
    * @brief Add a sound file from SDCard in queue to be played
    * @param char* filename incl. absolute path
+   * @return true if added to queue
    */
-  void addFileSoundToQueue(const char* source);
+  bool addFileSoundToQueue(const char* source);
 
   /**
    * @brief Add a sound file from web in queue to be played
    * @param char* url of sound file
+   * @return true if added to queue
    */
-  void addUrlSoundToQueue(const char* source);
+  bool addUrlSoundToQueue(const char* source);
 
   /**
    * @brief Play text directly via TTS
    * @param char* text to play
    * @param char* language to use in TTS
+   * @return true if playback started
    */
-  void playTts(const char* text, const char* language);
+  bool playTts(const char* text, const char* language);
 
   /**
    * @brief Play sound file from web directly
    * @param char* url of sound file
+   * @return true if playback started
    */
-  void playUrl(const char* url);
+  bool playUrl(const char* url);
 
   /**
    * @brief Play sound file from SDCard directly
    * @param char* filename incl. absolute path
+   * @return true if playback started
    */
-  void playFile(const char* path);
+  bool playFile(const char* path);
 
   /**
    * @brief Set the volume (0-21)
@@ -269,12 +225,13 @@ public:
    */
   void setCartridgeConfig(const cartridge_config_t& cfg) {
     cartridgeCfg = cfg;
+    cartridgeConfigured = true;
   }
 
   /**
-   * @brief Access the low-level cartridge API directly.
-   *        Only valid after begin() with INIT_CARTRIDGE.
-   *        Use cartridge_read(), cartridge_write(), cartridge_read_reg() etc.
+   * @brief Check if the cartridge subsystem was initialized successfully.
+   *        Use the low-level cartridge API (cartridge_read(), cartridge_write(),
+   *        cartridge_read_reg() etc.) directly afterwards.
    * @return true if cartridge was initialized successfully
    */
   bool isCartridgeReady() const {
@@ -287,26 +244,4 @@ public:
   //------------------------------------------------------
   int waitForInput(int ticks);
   uint32_t getInputState(void);
-
-  //--------------------------- BUTTONS -----------------------------
-  /**
-   * @brief Check if a button is pressed
-   * @param uint16_t id of button
-   * @return true if pressed
-   */
-//  bool isButtonPressed(const uint16_t key);
-  /**
-   * @brief Add handler for button event
-   * @param void (*userDefinedEventHandler) function to handle button events
-   */
-//  void setButtonEventHandler(void (*userDefinedEventHandler)(const uint8_t event, const uint16_t value)) {
-//    buttonEventHandler = userDefinedEventHandler;
-//  }
-  /**
-   * @brief Add handler for sound event
-   * @param void (*userDefinedEventHandler) function to handle sound events
-   */
-//  void setSoundEventHandler(void (*userDefinedEventHandler)(const uint8_t event, const uint16_t value)) {
-//    soundEventHandler = userDefinedEventHandler;
-//  }
 };

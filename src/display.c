@@ -142,6 +142,13 @@ void ili9341_deinit()
     gpio_reset_pin(LCD_PIN_NUM_BCKL);
 }
 
+void ili9341_set_backlight(uint8_t brightness)
+{
+    uint32_t duty = ((uint32_t)brightness * 0x1FFF) / 255;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
 void ili9341_write_frame(const uint16_t *buffer)
 {
     ili9341_writeLE(buffer);

@@ -29,6 +29,7 @@ void ili9341_init(void);
 void ili9341_deinit(void);
 void ili9341_writeBE(const uint16_t *buffer);
 void ili9341_write_frame(const uint16_t *buffer);
+void ili9341_set_backlight(uint8_t brightness);
 
 #ifdef __cplusplus
 }

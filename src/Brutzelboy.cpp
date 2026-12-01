@@ -1,75 +1,23 @@
+#include <Arduino.h>
 #include <esp_log.h>
-
-#include "Brutzelboy.h"
-#include "Audio.h"
+#include <esp_heap_caps.h>
 #include <FS.h>
-#include "SPIFFS.h"
+#include <SPI.h>
+#include <SD.h>
+#include <SPIFFS.h>
 
 extern "C"
 {
 #include "ugui/ugui.h"
 }
-#define SOUND_QUEUE_LENGTH 16
+
+#include "Brutzelboy.h"
 
 static const char* TAG = "BRUTZELBOY";
-const String wifiConfig = "/retro-go/config/wifi.json";
 
 Brutzelboy* Brutzelboy::current_instance = nullptr;
 
-
-Audio audio;enum SoundType {
-  tts,
-  file,
-  url
-};
-
-struct Sound {
-  SoundType type;
-  char source[161];
-  char language[6];
-};
-
-Sound soundQueue[SOUND_QUEUE_LENGTH];
-volatile bool soundIsPlaying = false;
-volatile uint8_t soundPlayed = 255;
-volatile uint8_t queuePointer = 255;
-
-TaskHandle_t TaskSound;
-
-
 SPIClass spi = SPIClass();
-
-// Dummy function, if handlers are not used
-void doNothing(const uint8_t event, const uint16_t value) {}
-
-// audio callbacks
-void taskPlaySound(void* pvParameters) {
-  Brutzelboy* boy = (Brutzelboy*)pvParameters;
-  for (;;) {
-    audio.loop();
-
-    if (!soundIsPlaying) {
-      boy->playQueuedSound();
-    }
-
-    vTaskDelay(1 / portTICK_PERIOD_MS);
-  }
-}
-
-void audio_info_callback(Audio::msg_t m) {
-  switch (m.e) {
-    case Audio::evt_eof:
-      ESP_LOGI(TAG, "Sound done");
-      soundIsPlaying = false;
-      break;
-    case Audio::evt_info:
-      if (String(m.msg).startsWith("End of")) {
-        ESP_LOGI(TAG, "Sound done");
-        soundIsPlaying = false;
-      }
-      break;
-  }
-}
 
 // Static callback wrapper for display
 void Brutzelboy::gui_pixel_callback(int16_t x, int16_t y, uint16_t color) {
@@ -80,19 +28,16 @@ void Brutzelboy::gui_pixel_callback(int16_t x, int16_t y, uint16_t color) {
   }
 }
 
-Brutzelboy::Brutzelboy() {
-  Brutzelboy(255);
-}
-
 Brutzelboy::Brutzelboy(uint8_t hardware)
   : framebuffer(nullptr) {
   current_instance = this;
-
-  buttonEventHandler = doNothing;
-  soundEventHandler = doNothing;
   hardwareSupport = hardware;
+  ssid[0] = '\0';
+  pwd[0] = '\0';
   memset(&cartridgeCfg, 0, sizeof(cartridgeCfg));
 }
+
+Brutzelboy::Brutzelboy() : Brutzelboy(255) {}
 
 Brutzelboy::~Brutzelboy() {
   if (framebuffer) {
@@ -105,15 +50,17 @@ Brutzelboy::~Brutzelboy() {
 
 
 void Brutzelboy::begin(const char* ssid, const char* pwd) {
-  strcpy(this->ssid, ssid);
-  strcpy(this->pwd, pwd);
+  strncpy(this->ssid, ssid, WIFI_CREDENTIAL_MAX - 1);
+  this->ssid[WIFI_CREDENTIAL_MAX - 1] = '\0';
+  strncpy(this->pwd, pwd, WIFI_CREDENTIAL_MAX - 1);
+  this->pwd[WIFI_CREDENTIAL_MAX - 1] = '\0';
   begin();
 }
 
 void Brutzelboy::begin() {
-  ESP_LOGI(TAG, "Free heap: %d\n", ESP.getFreeHeap());
-  ESP_LOGI(TAG, "Free PSRAM: %d\n", ESP.getFreePsram());
-  
+  ESP_LOGI(TAG, "Free heap: %d", ESP.getFreeHeap());
+  ESP_LOGI(TAG, "Free PSRAM: %d", ESP.getFreePsram());
+
   if (hardwareSupport & INIT_BUTTONS) {
     input_init();
   }
@@ -131,20 +78,13 @@ void Brutzelboy::begin() {
   if (hardwareSupport & INIT_LCD) {
     initDisplay();
   } else {
-    setLcd(false);
+    digitalWrite(RG_GPIO_LCD_BCKL, LOW);
   }
   if (hardwareSupport & INIT_AUDIO) {
-    initAudio();
-    xTaskCreatePinnedToCore(
-      taskPlaySound,  // Task function
-      "TaskSound",    // name of task
-      16384,          // Stack size of task
-      (void*)this,    // parameter of the task
-      1,              // priority of the task
-      &TaskSound,     // Task handle to keep track of created task
-      0);             // pin task to core 1
-  }
-  if (hardwareSupport & INIT_WIFI) {
+    if (!audio.begin()) {
+      hardwareSupport &= ~INIT_AUDIO;
+    }
+  }  if (hardwareSupport & INIT_WIFI) {
     initWiFi();
   }
   if (hardwareSupport & INIT_CARTRIDGE) {
@@ -161,7 +101,7 @@ void Brutzelboy::begin() {
     if (i2c_err == ESP_OK || i2c_err == ESP_ERR_INVALID_STATE) {
       initCartridge();
     } else {
-      ESP_LOGE("BRUTZELBOY", "I2C init failed: %s", esp_err_to_name(i2c_err));
+      ESP_LOGE(TAG, "I2C init failed: %s", esp_err_to_name(i2c_err));
       hardwareSupport &= ~INIT_CARTRIDGE;
     }
   }
@@ -169,7 +109,7 @@ void Brutzelboy::begin() {
     initInfrared();
   }
 
-  Serial.println("Der Brutzelboy meldet sich zum Dienst. Folgendes wird unterstützt:");
+  Serial.println("Der Brutzelboy meldet sich zum Dienst. Folgendes wird unterstuetzt:");
   if (hardwareSupport & INIT_LCD) Serial.println("\t* Display");
   if (hardwareSupport & INIT_BUTTONS) Serial.println("\t* Buttons");
   if (hardwareSupport & INIT_SPIFFS) Serial.println("\t* SPIFFS (nicht getestet)");
@@ -183,16 +123,15 @@ void Brutzelboy::begin() {
 
 void Brutzelboy::initDisplay() {
   ESP_LOGI(TAG, "initDisplay");
-  // Allocate framebuffer in PSRAM
   size_t buffer_size = SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
   framebuffer = (uint16_t*)heap_caps_malloc(buffer_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
   if (!framebuffer) {
-    ESP_LOGE(TAG, "ERROR: Failed to allocate framebuffer!\n");
+    ESP_LOGE(TAG, "ERROR: Failed to allocate framebuffer!");
     hardwareSupport &= ~INIT_LCD;
     return;
   }
-  ESP_LOGI(TAG, "Framebuffer allocated at: %p\n", framebuffer);
+  ESP_LOGI(TAG, "Framebuffer allocated at: %p", framebuffer);
 
   ili9341_init();
   UG_Init(&gui, gui_pixel_callback, SCREEN_WIDTH, SCREEN_HEIGHT);
@@ -200,29 +139,25 @@ void Brutzelboy::initDisplay() {
   memset(framebuffer, 0, buffer_size);
   updateDisplay();
   ESP_LOGI(TAG, "LCD initialized successfully");
-  hardwareSupport |= INIT_LCD;
 }
 
 void Brutzelboy::initWiFi() {
   ESP_LOGI(TAG, "initWiFi");
-  if (strlen(ssid) == 0 || strlen(pwd) == 0) {
-    readWifiConfig();
+
+  bool ok = false;
+  if (ssid[0] != '\0' && pwd[0] != '\0') {
+    ok = wifi.connect(ssid, pwd);
+  } else if (hardwareSupport & INIT_SD_CARD) {
+    ok = wifi.connectFromConfig(SD, WIFI_CONFIG_PATH);
+  } else {
+    ESP_LOGE(TAG, "No wifi credentials. Set them via begin(ssid, pwd) or provide %s on the SD card", WIFI_CONFIG_PATH);
   }
-  if (strlen(ssid) == 0 || strlen(pwd) == 0) {
+
+  if (!ok) {
     Serial.println("ERROR: WIFI konnte nicht verbunden werden!");
-    Serial.println("Prüfe die Datei \"/retro-go/config/wifi.json\" auf der SDCard oder stelle SSID und PWD im INO ein!");
-    delay(2000);
+    Serial.println("Pruefe die Datei \"" WIFI_CONFIG_PATH "\" auf der SDCard oder stelle SSID und PWD im INO ein!");
     hardwareSupport &= ~INIT_WIFI;
-    return;
   }
-  ESP_LOGI(TAG, "Connect to WiFi");
-  WiFi.begin(ssid, pwd);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    ESP_LOGI(TAG, ".");
-  }
-  ESP_LOGI(TAG, "WiFi connected!");
-  hardwareSupport |= INIT_WIFI;
 }
 
 void Brutzelboy::initSPIFFS() {
@@ -231,10 +166,8 @@ void Brutzelboy::initSPIFFS() {
   if (!SPIFFS.begin(false)) {
     ESP_LOGW(TAG, "SPIFFS not formatted, formatting now...");
 
-    // Formatieren des internen Flash, NICHT die SD-Karte
     if (!SPIFFS.begin(true)) {
       ESP_LOGE(TAG, "ERROR: SPIFFS format failed");
-      delay(2000);
       hardwareSupport &= ~INIT_SPIFFS;
       return;
     }
@@ -242,18 +175,6 @@ void Brutzelboy::initSPIFFS() {
   }
 
   ESP_LOGI(TAG, "SPIFFS mounted successfully");
-  hardwareSupport |= INIT_SPIFFS;
-}
-
-void Brutzelboy::initAudio() {
-  ESP_LOGI(TAG, "initAudio");
-  Audio::audio_info_callback = audio_info_callback;
-  audio.setPinout(RG_GPIO_SND_I2S_BCK, RG_GPIO_SND_I2S_WS, RG_GPIO_SND_I2S_DATA);
-  queuePointer = 0;
-  soundPlayed = 0;
-  audio.setVolume(16);
-  ESP_LOGI(TAG, "Audio initialized successfully");
-  hardwareSupport |= INIT_AUDIO;
 }
 
 void Brutzelboy::initSDCard() {
@@ -265,15 +186,12 @@ void Brutzelboy::initSDCard() {
     delay(2000);
   }
   ESP_LOGI(TAG, "SD-Card mounted successfully");
-  hardwareSupport |= INIT_SD_CARD;
 }
 
 void Brutzelboy::initCartridge() {
   ESP_LOGI(TAG, "initCartridge");
 
-  // Standard-Konfiguration falls nicht vom Aufrufer gesetzt
-  // (i2c_port 0 = I2C_NUM_0, muss mit RG_I2C_SDA/CLK initialisiert sein)
-  if (cartridgeCfg.i2c_port == 0 && cartridgeCfg.addr_u1 == 0) {
+  if (!cartridgeConfigured) {
     cartridge_config_t def = CARTRIDGE_DEFAULT_CONFIG(I2C_NUM_0);
     cartridgeCfg = def;
   }
@@ -291,13 +209,10 @@ void Brutzelboy::initCartridge() {
     ESP_LOGW(TAG, "No cartridge detected (identifier bit low)");
   }
 
-  hardwareSupport |= INIT_CARTRIDGE;
   ESP_LOGI(TAG, "Cartridge ready");
 }
 
 void Brutzelboy::initInfrared() {
-  ESP_LOGI(TAG, "initInfrared");
-  // TO BE DONE!
   ESP_LOGI(TAG, "Infrared leds are not supported by now");
   hardwareSupport &= ~INIT_INFRARED;
 }
@@ -306,137 +221,75 @@ void Brutzelboy::initInfrared() {
 /************************************************************************
  * SOUND FUNCTION
  ************************************************************************/
-void Brutzelboy::playTts(const char* text, const char* language) {
-  if (!(hardwareSupport & INIT_AUDIO) || !(hardwareSupport & INIT_WIFI)) {
-    ESP_LOGE(TAG, "ERROR: Hardware does not support function \"playTTS\". Please check initialization of Brutzelboy.");
-    return;
+bool Brutzelboy::audioSupports(SoundType type) const {
+  if (!(hardwareSupport & INIT_AUDIO)) {
+    return false;
   }
-  if (queuePointer == soundPlayed)
-    return;
-
-  if (!soundIsPlaying) {
-    soundIsPlaying = true;
-    char buf[150];
-    strncpy(buf, text, 150);
-    ESP_LOGI(TAG, "talk(%d:%d): '%s'\n", soundPlayed % SOUND_QUEUE_LENGTH, queuePointer % SOUND_QUEUE_LENGTH, buf);
-    audio.connecttospeech(buf, language);
+  if (type == SOUND_TTS || type == SOUND_URL) {
+    return hardwareSupport & INIT_WIFI;
   }
+  if (type == SOUND_FILE) {
+    return hardwareSupport & INIT_SD_CARD;
+  }
+  return true;
 }
 
-void Brutzelboy::playUrl(const char* url) {
-  if (!(hardwareSupport & INIT_AUDIO) || !(hardwareSupport & INIT_WIFI)) {
-    ESP_LOGE(TAG, "ERROR: Hardware does not support function \"playURL\". Please check initialization of Brutzelboy.");
-    return;
+bool Brutzelboy::playTts(const char* text, const char* language) {
+  if (!audioSupports(SOUND_TTS)) {
+    ESP_LOGE(TAG, "playTts needs INIT_AUDIO and INIT_WIFI");
+    return false;
   }
-  if (!soundIsPlaying) {
-    soundIsPlaying = true;
-    audio.connecttohost(url);
-  }
+  return audio.playTts(text, language);
 }
 
-void Brutzelboy::playFile(const char* path) {
-  if (!(hardwareSupport & INIT_AUDIO) || !(hardwareSupport & INIT_SD_CARD)) {
-    ESP_LOGE(TAG, "ERROR: Hardware does not support function \"playFile\". Please check initialization of Brutzelboy.");
-    return;
+bool Brutzelboy::playUrl(const char* url) {
+  if (!audioSupports(SOUND_URL)) {
+    ESP_LOGE(TAG, "playUrl needs INIT_AUDIO and INIT_WIFI");
+    return false;
   }
-  if (!soundIsPlaying) {
-    soundIsPlaying = true;
-    audio.connecttoFS(SD, path);
-  }
+  return audio.playUrl(url);
 }
 
-void Brutzelboy::addTtsSoundToQueue(const char* source, const char* language) {
-  if (!(hardwareSupport & INIT_AUDIO) || !(hardwareSupport & INIT_WIFI)) {
-    ESP_LOGE(TAG, "ERROR: Hardware does not support function \"addTTSSoundToQueue\". Please check initialization of Brutzelboy.");
-    return;
+bool Brutzelboy::playFile(const char* path) {
+  if (!audioSupports(SOUND_FILE)) {
+    ESP_LOGE(TAG, "playFile needs INIT_AUDIO and INIT_SD_CARD");
+    return false;
   }
-  uint8_t nextSound = (queuePointer + 1) % SOUND_QUEUE_LENGTH;
-
-  if (soundPlayed % SOUND_QUEUE_LENGTH == nextSound) {
-    ESP_LOGI(TAG, "Skip(%d:%d): '%s'\n", soundPlayed % SOUND_QUEUE_LENGTH, nextSound, source);
-    return;
-  }
-  ESP_LOGI(TAG, "Add(%d:%d): '%s'\n", soundPlayed % SOUND_QUEUE_LENGTH, nextSound, source);
-
-  Sound current;
-  current.type = tts;
-  strncpy(current.source, source, 160);
-  current.source[160] = '\0';
-  strncpy(current.language, language, 5);
-  current.language[5] = '\0';
-  soundQueue[nextSound] = current;
-  queuePointer = nextSound;
+  return audio.playFile(path);
 }
 
-void Brutzelboy::addFileSoundToQueue(const char* source) {
-  if (!(hardwareSupport & INIT_AUDIO) || !(hardwareSupport & INIT_SD_CARD)) {
-    ESP_LOGE(TAG, "ERROR: Hardware does not support function \"addFileSoundToQueue\". Please check initialization of Brutzelboy.");
-    return;
+bool Brutzelboy::addTtsSoundToQueue(const char* source, const char* language) {
+  if (!audioSupports(SOUND_TTS)) {
+    ESP_LOGE(TAG, "addTtsSoundToQueue needs INIT_AUDIO and INIT_WIFI");
+    return false;
   }
-  uint8_t nextSound = (queuePointer + 1) % SOUND_QUEUE_LENGTH;
-  if (soundPlayed % SOUND_QUEUE_LENGTH == nextSound) {
-    ESP_LOGI(TAG, "Skip(%d:%d): '%s'\n", soundPlayed % SOUND_QUEUE_LENGTH, nextSound, source);
-    return;
-  }
-
-  Sound current;
-  current.type = file;
-  strncpy(current.source, source, 160);
-  current.source[160] = '\0';
-  soundQueue[nextSound] = current;
-  queuePointer = nextSound;
+  return audio.queueTts(source, language);
 }
 
-void Brutzelboy::addUrlSoundToQueue(const char* source) {
-  if (!(hardwareSupport & INIT_AUDIO) || !(hardwareSupport & INIT_WIFI)) {
-    ESP_LOGE(TAG, "ERROR: Hardware does not support function \"addUrlSoundToQueue\". Please check initialization of Brutzelboy.");
-    return;
+bool Brutzelboy::addFileSoundToQueue(const char* source) {
+  if (!audioSupports(SOUND_FILE)) {
+    ESP_LOGE(TAG, "addFileSoundToQueue needs INIT_AUDIO and INIT_SD_CARD");
+    return false;
   }
-  uint8_t nextSound = (queuePointer + 1) % SOUND_QUEUE_LENGTH;
-  if (soundPlayed % SOUND_QUEUE_LENGTH == nextSound) {
-    ESP_LOGI(TAG, "Skip(%d:%d): '%s'\n", soundPlayed % SOUND_QUEUE_LENGTH, nextSound, source);
-    return;
-  }
+  return audio.queueFile(source);
+}
 
-  Sound current;
-  current.type = file;
-  strncpy(current.source, source, 160);
-  current.source[160] = '\0';
-  soundQueue[nextSound] = current;
-  queuePointer = nextSound;
+bool Brutzelboy::addUrlSoundToQueue(const char* source) {
+  if (!audioSupports(SOUND_URL)) {
+    ESP_LOGE(TAG, "addUrlSoundToQueue needs INIT_AUDIO and INIT_WIFI");
+    return false;
+  }
+  return audio.queueUrl(source);
 }
 
 void Brutzelboy::playQueuedSound() {
-  if (soundPlayed == queuePointer) {
-    return;
-  }
-
-  uint8_t nextSound = (soundPlayed + 1) % SOUND_QUEUE_LENGTH;
-  Sound current = soundQueue[nextSound];
-
-  soundIsPlaying = true;
-  ESP_LOGI(TAG, "Talk(%d:%d): '%s'\n", nextSound, queuePointer, current.source);
-
-  if (current.type == tts) {
-    audio.connecttospeech(current.source, current.language);
-  } else if (current.type == file) {
-    audio.connecttoFS(SD, current.source);
-  } else if (current.type == url) {
-    audio.connecttohost(current.source);
-  }
-  soundPlayed = nextSound;
+  audio.playQueued();
 }
 
 void Brutzelboy::setVolume(uint8_t volume) {
   if (!(hardwareSupport & INIT_AUDIO)) {
-    ESP_LOGE(TAG, "ERROR: Hardware does not support function \"setVolume\". Please check initialization of Brutzelboy.");
+    ESP_LOGE(TAG, "setVolume needs INIT_AUDIO");
     return;
-  }
-  if (volume > 21) {
-    volume = 21;
-  }
-  if (volume < 0) {
-    volume = 0;
   }
   audio.setVolume(volume);
 }
@@ -445,23 +298,19 @@ void Brutzelboy::setVolume(uint8_t volume) {
  * DISPLAY FUNCTION
  ************************************************************************/
 void Brutzelboy::setLcd(const bool on) {
-  if (!(hardwareSupport & INIT_LCD)) {
-    ESP_LOGE(TAG, "ERROR: Hardware does not support function \"setLcd\". Please check initialization of Brutzelboy.");
-    return;
-  }
-  if (on) {
-    analogWrite(RG_GPIO_LCD_BCKL, 255);
+  if (hardwareSupport & INIT_LCD) {
+    ili9341_set_backlight(on ? 255 : 0);
   } else {
-    analogWrite(RG_GPIO_LCD_BCKL, 0);
+    digitalWrite(RG_GPIO_LCD_BCKL, on ? HIGH : LOW);
   }
 }
 
 void Brutzelboy::setBrightness(uint8_t bightness) {
-  if (!(hardwareSupport & INIT_LCD)) {
-    ESP_LOGE(TAG, "ERROR: Hardware does not support function \"setBrightness\". Please check initialization of Brutzelboy.");
-    return;
+  if (hardwareSupport & INIT_LCD) {
+    ili9341_set_backlight(bightness);
+  } else {
+    digitalWrite(RG_GPIO_LCD_BCKL, bightness > 0 ? HIGH : LOW);
   }
-  analogWrite(RG_GPIO_LCD_BCKL, bightness);
 }
 
 void Brutzelboy::updateDisplay() {
@@ -517,6 +366,7 @@ void Brutzelboy::fillCircle(int16_t x, int16_t y, int16_t radius, uint16_t color
 void Brutzelboy::drawArc(int16_t x0, int16_t y0, int16_t radius, uint8_t sector, uint16_t color) {
   UG_DrawArc(x0, y0, radius, sector, color);
 }
+
 void Brutzelboy::drawMesh(int16_t x1, int16_t y1, int16_t x2, int16_t y2, uint16_t color) {
   UG_DrawMesh(x1, y1, x2, y2, color);
 }
@@ -573,9 +423,6 @@ void Brutzelboy::drawBitmap16(int16_t x, int16_t y, uint16_t w, uint16_t h, uint
 /************************************************************************
  * KEY FUNCTIONS
  ************************************************************************/
-//------------------------------------------------------
-// Input functions
-//------------------------------------------------------
 int Brutzelboy::waitForInput(int ticks)
 {
   return input_wait_for_button_press(ticks);
@@ -603,78 +450,4 @@ void Brutzelboy::setLed(const bool on) {
  * LOOP
  ************************************************************************/
 void Brutzelboy::loop() {
-}
-
-
-/************************************************************************
- * READ CONFIG
- ************************************************************************/
-void Brutzelboy::parseCredentialValues(const char* s) {
-  uint8_t pos[4];
-  uint8_t index = 0;
-
-  for (uint8_t i = 0; s[i] != '\0'; i++) {
-    if (s[i] == '\"') {
-      pos[index++] = i;
-    }
-  }
-  if (index != 4) {
-    ESP_LOGE(TAG, "Error parsing wifi.json line %s\n", s);
-    return;
-  }
-  char key[1000];
-  uint8_t i = 0;
-  pos[0]++;
-  pos[2]++;
-  for (i = 0; i < pos[1] - pos[0] && s[pos[0] + i] != '\0'; i++) {
-    key[i] = s[pos[0] + i];
-  }
-  key[i] = '\0';
-
-  char value[1000];
-  for (i = 0; i < pos[3] - pos[2] && s[pos[2] + i] != '\0'; i++) {
-    value[i] = s[pos[2] + i];
-  }
-  value[i] = '\0';
-
-  if (strcmp(key, "ssid0") == 0) {
-    strcpy(this->ssid, value);
-  }
-  if (strcmp(key, "password0") == 0) {
-    strcpy(this->pwd, value);
-  }
-}
-
-void Brutzelboy::readWifiConfig() {
-  strcpy(ssid, "");
-  strcpy(pwd, "");
-  if (!(hardwareSupport & INIT_SD_CARD)) {
-    return;
-  }
-
-  File file = SD.open(wifiConfig);
-  if (!file) {
-    ESP_LOGW(TAG, "wifi.json does not exists");
-    return;
-  }
-  char line[1000];
-  uint16_t pos = 0;
-  while (file.available()) {
-    int c = file.read();
-    if (c == '\n') {
-      line[pos] = '\0';
-      pos = 0;
-      char buf[1000];
-      strcpy(buf, line);
-      if (strstr(buf, "{") == NULL) {
-        parseCredentialValues(buf);
-      }
-    } else {
-      line[pos++] = (char)c;
-    }
-    if (strlen(ssid) > 0 && strlen(pwd) > 0) {
-      break;
-    }
-  }
-  file.close();
 }
